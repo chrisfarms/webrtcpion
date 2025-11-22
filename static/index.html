@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>WebRTC Chat Test (Browser)</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      max-width: 800px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+    }
+    #log {
+      border: 1px solid #ccc;
+      padding: 0.5rem;
+      height: 250px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      background: #fafafa;
+      margin-bottom: 1rem;
+    }
+    #controls {
+      display: flex;
+      gap: 0.5rem;
+      margin-top: 0.5rem;
+    }
+    #message {
+      flex: 1;
+    }
+    input, button {
+      font-size: 1rem;
+      padding: 0.3rem 0.5rem;
+    }
+    fieldset {
+      margin-bottom: 1rem;
+    }
+  </style>
+</head>
+<body>
+  <h1>WebRTC Chat Test (Browser)</h1>
+
+  <p>
+    This page acts like the Go client:
+    it connects to your Pion server, opens a <code>chat</code> DataChannel,
+    and sends/receives text. It will auto-reconnect on failures.
+  </p>
+
+  <fieldset>
+    <legend>Connection settings</legend>
+    <label>
+      Signalling URL:
+      <input id="signalUrl" size="40" />
+    </label>
+    <br />
+    <label>
+      TURN/STUN Host:
+      <input id="turnHost" size="20" />
+    </label>
+    <label>
+      Port:
+      <input id="turnPort" size="6" value="3478" />
+    </label>
+    <br />
+    <label>
+      TURN Username:
+      <input id="turnUser" size="10" value="user" />
+    </label>
+    <label>
+      TURN Password:
+      <input id="turnPass" size="10" value="pass" />
+    </label>
+    <br />
+    <button id="connectBtn">Connect / Reconnect</button>
+  </fieldset>
+
+  <div id="log"></div>
+
+  <div id="controls">
+    <input id="message" placeholder="Type a message…" />
+    <button id="sendBtn" disabled>Send</button>
+  </div>
+
+  <script>
+    // ---------- Logging ----------
+    const logEl = document.getElementById("log");
+    function log(...args) {
+      const msg = args.map(String).join(" ");
+      logEl.textContent += msg + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+      console.log(...args);
+    }
+
+    // ---------- UI elements ----------
+    const signalUrlInput = document.getElementById("signalUrl");
+    const turnHostInput  = document.getElementById("turnHost");
+    const turnPortInput  = document.getElementById("turnPort");
+    const turnUserInput  = document.getElementById("turnUser");
+    const turnPassInput  = document.getElementById("turnPass");
+    const connectBtn     = document.getElementById("connectBtn");
+    const sendBtn        = document.getElementById("sendBtn");
+    const messageInput   = document.getElementById("message");
+
+    if (!signalUrlInput.value) {
+      signalUrlInput.value = window.location.origin + "/offer";
+    }
+    if (!turnHostInput.value) {
+      turnHostInput.value = window.location.hostname || "localhost";
+    }
+
+    // ---------- Connection state ----------
+    let pc = null;
+    let dc = null;
+
+    // Timers:
+    let disconnectTimer = null;      // handles "disconnected" grace period
+    let reconnectTimer = null;       // handles backoff reconnect
+    let connectTimeoutTimer = null;  // handles "stuck in checking" timeout
+
+    let backoffMs = 100;
+    const maxBackoffMs = 1000;
+
+    connectBtn.addEventListener("click", () => {
+      backoffMs = 100;
+      startConnection().catch(err => log("ERROR:", err));
+    });
+
+    sendBtn.addEventListener("click", () => {
+      const text = messageInput.value.trim();
+      if (!text || !dc || dc.readyState !== "open") return;
+      dc.send(text);
+      log(">>", text);
+      messageInput.value = "";
+    });
+
+    messageInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        sendBtn.click();
+      }
+    });
+
+    // ---------- Core connection logic ----------
+
+    async function startConnection() {
+      // Clear any previous timers
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      clearTimeout(connectTimeoutTimer);
+      connectTimeoutTimer = null;
+
+      sendBtn.disabled = true;
+
+      const signalUrl = signalUrlInput.value.trim();
+      const turnHost  = turnHostInput.value.trim();
+      const turnPort  = parseInt(turnPortInput.value.trim(), 10) || 3478;
+      const turnUser  = turnUserInput.value.trim();
+      const turnPass  = turnPassInput.value.trim();
+
+      if (!signalUrl) {
+        throw new Error("Signalling URL is empty");
+      }
+
+      if (pc) {
+        pc.oniceconnectionstatechange = null;
+        pc.onconnectionstatechange = null;
+        pc.close();
+      }
+
+      log("Creating new RTCPeerConnection…");
+      pc = new RTCPeerConnection({
+        iceServers: [{
+          urls: [
+            `stun:${turnHost}:${turnPort}`,
+            `turn:${turnHost}:${turnPort}?transport=udp`,
+          ],
+          username: turnUser,
+          credential: turnPass,
+        }],
+      });
+
+      pc.oniceconnectionstatechange = () => {
+        log("ICE state (browser):", pc.iceConnectionState);
+        handleConnectionState();
+      };
+      pc.onconnectionstatechange = () => {
+        log("PC state (browser):", pc.connectionState);
+        handleConnectionState();
+      };
+
+      log("Creating DataChannel 'chat' (unordered, maxRetransmits=0)…");
+      dc = pc.createDataChannel("chat", {
+        ordered: false,
+        maxRetransmits: 0,
+      });
+
+      dc.onopen = () => {
+        log("DataChannel opened.");
+        sendBtn.disabled = false;
+        messageInput.focus();
+      };
+      dc.onclose = () => {
+        log("DataChannel closed.");
+        sendBtn.disabled = true;
+      };
+      dc.onmessage = ev => log("<<", ev.data);
+
+      // Offer/answer
+      log("Creating offer…");
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      log("Waiting briefly for ICE gathering…");
+      await waitForIceGatheringComplete(pc, 2000);
+
+      log("Sending offer to server…");
+      const resp = await fetch(signalUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(pc.localDescription),
+      });
+
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Signalling server error: ${resp.status} ${text}`);
+      }
+
+      const answer = await resp.json();
+      log("Received answer; setting remote description…");
+      await pc.setRemoteDescription(answer);
+
+      // Connection timeout: if we sit in "checking" too long, give up & reconnect
+      const connectTimeout = 4000; // 10s
+      log(`Waiting up to ${connectTimeout}ms for ICE to connect…`);
+      connectTimeoutTimer = setTimeout(() => {
+        connectTimeoutTimer = null;
+        if (!pc) return;
+        const state = pc.iceConnectionState;
+        if (state !== "connected" && state !== "closed" && state !== "failed") {
+          log(`Connect timeout; ICE state was ${state}. Closing and scheduling reconnect.`);
+          try { pc.close(); } catch (e) { /* ignore */ }
+          scheduleReconnect();
+        }
+      }, connectTimeout);
+    }
+
+    function handleConnectionState() {
+      if (!pc) return;
+
+      const cs  = pc.connectionState;
+      const ics = pc.iceConnectionState;
+
+      // Success: ICE connected
+      if (ics === "connected") {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+        clearTimeout(connectTimeoutTimer);
+        connectTimeoutTimer = null;
+        backoffMs = 100;  // reset backoff
+        logSelectedCandidatePair();
+        return;
+      }
+
+      // Hard failure
+      if (cs === "failed" || cs === "closed" || ics === "failed") {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+        clearTimeout(connectTimeoutTimer);
+        connectTimeoutTimer = null;
+        scheduleReconnect();
+        return;
+      }
+
+      // Transient disconnect → give it a small window to recover
+      if (ics === "disconnected") {
+        if (disconnectTimer) return; // already waiting
+        disconnectTimer = setTimeout(() => {
+          disconnectTimer = null;
+          if (!pc) return;
+          if (pc.iceConnectionState === "disconnected") {
+            log("ICE still disconnected after grace period; scheduling reconnect.");
+            scheduleReconnect();
+          }
+        }, 1000);
+      }
+    }
+
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      log(`Scheduling reconnect in ${backoffMs}ms…`);
+
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        startConnection().catch(err => {
+          log("Reconnect failed:", err);
+          backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+          scheduleReconnect();
+        });
+      }, backoffMs);
+    }
+
+    function waitForIceGatheringComplete(pc, timeoutMs) {
+      if (pc.iceGatheringState === "complete") {
+        return Promise.resolve();
+      }
+      return new Promise(resolve => {
+        function checkState() {
+          if (pc.iceGatheringState === "complete") {
+            pc.removeEventListener("icegatheringstatechange", checkState);
+            clearTimeout(timer);
+            resolve();
+          }
+        }
+        const timer = setTimeout(() => {
+          pc.removeEventListener("icegatheringstatechange", checkState);
+          log(`ICE gathering timeout after ${timeoutMs}ms; continuing.`);
+          resolve();
+        }, timeoutMs);
+        pc.addEventListener("icegatheringstatechange", checkState);
+      });
+    }
+
+    // ---------- Debug: log selected candidate pair using getStats ----------
+    async function logSelectedCandidatePair() {
+      if (!pc) return;
+      try {
+        const stats = await pc.getStats();
+        let selectedPair, local, remote;
+
+        // Find the selected candidate pair via the "transport" report
+        stats.forEach(report => {
+          if (report.type === "transport" && report.selectedCandidatePairId) {
+            const pair = stats.get(report.selectedCandidatePairId);
+            if (!pair) return;
+            selectedPair = pair;
+            local = stats.get(pair.localCandidateId);
+            remote = stats.get(pair.remoteCandidateId);
+          }
+        });
+
+        if (!selectedPair || !local || !remote) {
+          log("Selected candidate pair: (could not determine from stats)");
+          return;
+        }
+
+        const lcType = local.candidateType || local.type;
+        const rcType = remote.candidateType || remote.type;
+        const lip = local.ip || local.address || local.ipAddress;
+        const rip = remote.ip || remote.address || remote.ipAddress;
+        const lport = local.port || local.portNumber;
+        const rport = remote.port || remote.portNumber;
+
+        log(
+          "Selected candidate pair:",
+          `local=${lcType} ${lip}:${lport} <-> remote=${rcType} ${rip}:${rport}`
+        );
+      } catch (e) {
+        log("getStats error while logging candidate pair:", e);
+      }
+    }
+  </script>
+</body>
+</html>
